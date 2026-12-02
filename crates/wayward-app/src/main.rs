@@ -8,6 +8,7 @@ mod input;
 mod popup_view;
 mod style;
 mod view;
+mod wm_rules;
 
 use iced::window::{self, Id as WindowId, Level, Position, Settings};
 use iced::{daemon, time, Point, Size, Subscription, Task};
@@ -44,6 +45,12 @@ pub struct AppState {
     reload: ReloadContext,
     pub(crate) bar_id: Option<WindowId>,
     pub(crate) popup_id: Option<WindowId>,
+    /// Foreground window captured when the popup opened; focus is handed back
+    /// to it when the popup is closed on purpose.
+    focus_return: Option<isize>,
+    /// Foreground window captured at launch; focus is handed back once the
+    /// bar receives its first activation, so starting wayward steals nothing.
+    launch_focus: Option<isize>,
     ai: Option<AiController>,
 }
 
@@ -133,6 +140,10 @@ fn boot() -> (AppState, Task<Message>) {
         None
     };
 
+    // winit brings a new window to the foreground when it shows it. Remember
+    // who had focus so the bar can hand it straight back.
+    let launch_focus = wayward_platform::foreground_window();
+
     let (bar_id, open_task) = window::open(window_settings(&loaded.config));
     let acquire = open_task
         .then(|id| {
@@ -167,6 +178,8 @@ fn boot() -> (AppState, Task<Message>) {
         reload,
         bar_id: Some(bar_id),
         popup_id: None,
+        focus_return: None,
+        launch_focus,
         ai,
     };
 
@@ -180,6 +193,9 @@ fn popup_settings(x: f32, y: f32) -> Settings {
         resizable: false,
         decorations: false,
         level: Level::AlwaysOnTop,
+        // Created hidden so the tool-window style can be applied before the
+        // first show; `PopupFocused` reveals it.
+        visible: false,
         platform_specific: iced::window::settings::PlatformSpecific {
             skip_taskbar: true,
             undecorated_shadow: false,
@@ -193,8 +209,10 @@ fn popup_settings(x: f32, y: f32) -> Settings {
 fn popup_position(config: &Config) -> (f32, f32) {
     let area = wayward_platform::primary_work_area_logical();
     let x = area.right - POPUP_WIDTH - POPUP_GAP;
+    // The work area already excludes the bar, so the popup starts one gap
+    // below the reserved edge instead of adding the bar height again.
     let y = match config.bar.position {
-        BarPosition::Top => area.top + config.bar.height as f32 + POPUP_GAP,
+        BarPosition::Top => area.top + POPUP_GAP,
         BarPosition::Bottom => area.bottom - POPUP_HEIGHT - POPUP_GAP,
     };
     wayward_platform::clamp_work_area(area, POPUP_WIDTH, POPUP_HEIGHT, (x, y))
@@ -204,6 +222,15 @@ fn close_popup(state: &mut AppState) -> Task<Message> {
     match state.popup_id.take() {
         Some(id) => iced::window::close(id),
         None => Task::none(),
+    }
+}
+
+/// Hand focus back to the window that had it before the popup opened. Only
+/// called when the popup closes on purpose — not when it lost focus because the
+/// user clicked another window.
+fn release_focus(state: &mut AppState) {
+    if let Some(hwnd) = state.focus_return.take() {
+        wayward_platform::restore_focus(hwnd);
     }
 }
 
@@ -252,6 +279,7 @@ fn apply_reload(state: &mut AppState, event: ReloadEvent) -> Task<Message> {
             let new_ai = ai_enabled(&state.config);
             if old_ai != new_ai {
                 let close_task = close_popup(state);
+                state.focus_return = None;
                 state.ai = if new_ai {
                     tracing::info!("AI module enabled via hot reload");
                     Some(AiController {
@@ -354,8 +382,9 @@ fn update(state: &mut AppState, message: Message) -> Task<Message> {
                 state.platform_error = Some(error.clone());
                 eprintln!("wayward: AppBar setup failed: {error}");
             }
-            // In daemon mode the window is created hidden; AppBar's MoveWindow runs
-            // before winit shows it, so re-apply the geometry through iced now.
+            // The window is created hidden so a tiling manager never sees an
+            // unstyled window; `attach` stamped WS_EX_TOOLWINDOW, reserved the
+            // strip and revealed the bar itself.
             let monitor = wayward_platform::primary_monitor_logical_size();
             let (size, position) =
                 geometry_for(&state.config, monitor.width_logical, monitor.height_logical);
@@ -414,11 +443,14 @@ fn update(state: &mut AppState, message: Message) -> Task<Message> {
         }
         Message::AiTogglePopup => {
             if state.popup_id.is_some() {
-                close_popup(state)
+                let close = close_popup(state);
+                release_focus(state);
+                close
             } else if state.ai.is_some() {
                 let (x, y) = popup_position(&state.config);
                 let (id, open_task) = iced::window::open(popup_settings(x, y));
                 state.popup_id = Some(id);
+                state.focus_return = wayward_platform::foreground_window();
                 tracing::info!("AI popup opened");
                 open_task.map(Message::PopupOpened)
             } else {
@@ -436,27 +468,57 @@ fn update(state: &mut AppState, message: Message) -> Task<Message> {
         }
         Message::AiKeyboard(input::PopupKey::Close) => {
             if state.popup_id.is_some() {
-                close_popup(state)
+                let close = close_popup(state);
+                release_focus(state);
+                close
             } else {
                 Task::none()
             }
         }
         Message::PopupOpened(id) => {
             tracing::info!("AI popup window ready: {id:?}");
+            iced::window::run(id, |window| {
+                use iced::window::raw_window_handle::RawWindowHandle;
+                match window.window_handle().map(|h| h.as_raw()) {
+                    Ok(RawWindowHandle::Win32(handle)) => Some(WindowHandle(handle.hwnd.get())),
+                    _ => None,
+                }
+            })
+            .map(Message::PopupFocused)
+        }
+        Message::PopupFocused(handle) => {
+            if let Some(handle) = handle {
+                // Stamp the tool-window style before the popup is first shown, so
+                // GlazeWM/komorebi skip it, then reveal it and hand it focus.
+                wayward_platform::show_popup(handle.0);
+            }
             Task::none()
         }
         Message::PopupClosed(id) | Message::PopupUnfocused(id) => {
             if state.popup_id == Some(id) {
                 tracing::info!("AI popup closed");
+                // Focus already moved elsewhere (unfocused) or the window is gone
+                // (closed); do not drag focus back.
+                state.focus_return = None;
                 close_popup(state)
             } else {
                 Task::none()
             }
         }
+        Message::BarFocused => {
+            // winit activated the bar while showing it; give focus back to
+            // whatever the user was working in before wayward started.
+            if let Some(hwnd) = state.launch_focus.take() {
+                wayward_platform::restore_focus(hwnd);
+            }
+            Task::none()
+        }
         Message::UiTick => Task::none(),
         Message::WindowCloseRequested(id) => {
             if state.popup_id == Some(id) {
-                close_popup(state)
+                let close = close_popup(state);
+                release_focus(state);
+                close
             } else if state.bar_id == Some(id) {
                 wayward_platform::shutdown();
                 iced::exit()
@@ -496,6 +558,17 @@ fn subscription(state: &AppState) -> Subscription<Message> {
         subscriptions.push(foreground_stream::subscription(
             foreground_stream::ForegroundKey,
         ));
+    }
+
+    if state.launch_focus.is_some() {
+        if let Some(bar_id) = state.bar_id {
+            subscriptions.push(iced::window::events().with(bar_id).filter_map(
+                |(tracked, (id, event))| {
+                    (id == tracked && matches!(event, iced::window::Event::Focused))
+                        .then_some(Message::BarFocused)
+                },
+            ));
+        }
     }
 
     if let Some(popup_id) = state.popup_id {
@@ -560,6 +633,9 @@ fn window_settings(config: &Config) -> Settings {
         decorations: false,
         level: Level::AlwaysOnTop,
         exit_on_close_request: false,
+        // Created hidden: `attach` stamps WS_EX_TOOLWINDOW / WS_EX_NOACTIVATE and
+        // reserves the strip before `Message::Ready` reveals the bar.
+        visible: false,
         platform_specific: iced::window::settings::PlatformSpecific {
             skip_taskbar: true,
             undecorated_shadow: false,
@@ -582,6 +658,16 @@ fn main() -> anyhow::Result<()> {
         cli::CliAction::OpenConfig => {
             let loaded = config_io::load_config()?;
             wayward_platform::open_in_explorer(&loaded.path)?;
+            return Ok(());
+        }
+        cli::CliAction::WmRules { target } => {
+            match wm_rules::rules_for(&target) {
+                Some(rules) => println!("{rules}"),
+                None => anyhow::bail!(
+                    "unknown window manager {target:?}; supported: {}",
+                    wm_rules::TARGETS.join(", ")
+                ),
+            }
             return Ok(());
         }
         cli::CliAction::SetCredential { provider } => {

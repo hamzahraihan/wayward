@@ -14,10 +14,12 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowTextW, PostThreadMessageW,
-    TranslateMessage, EVENT_SYSTEM_FOREGROUND, MSG, WINEVENT_OUTOFCONTEXT, WM_QUIT,
+    DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowTextW, GetWindowThreadProcessId,
+    PostThreadMessageW, TranslateMessage, EVENT_SYSTEM_FOREGROUND, MSG, WINEVENT_OUTOFCONTEXT,
+    WM_QUIT,
 };
 
 const TITLE_BUFFER: usize = 512;
@@ -208,6 +210,22 @@ unsafe extern "system" fn win_event_proc(
     _thread: u32,
     _time: u32,
 ) {
+    // SAFETY: GetForegroundWindow takes no arguments and returns an HWND by value.
+    let foreground = GetForegroundWindow();
+    if foreground.0.is_null() {
+        return;
+    }
+
+    let mut pid = 0u32;
+    // SAFETY: GetWindowThreadProcessId writes the owning process id into `pid`
+    // and returns the owning thread id by value; `foreground` is a live handle.
+    let _ = GetWindowThreadProcessId(foreground, Some(&mut pid));
+    // SAFETY: GetCurrentProcessId takes no arguments.
+    if pid == GetCurrentProcessId() {
+        // Our own bar/popup is focused; keep showing the last real window.
+        return;
+    }
+
     if let Some(title) = foreground_title() {
         if let Some(tx) = current_sender() {
             let _ = tx.send(ForegroundEvent { title });

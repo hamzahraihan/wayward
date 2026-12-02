@@ -35,8 +35,10 @@ pub enum Message {
     AiRefreshPopup,
     AiKeyboard(input::PopupKey),
     PopupOpened(iced::window::Id),
+    PopupFocused(Option<wayward_platform::WindowHandle>),
     PopupClosed(iced::window::Id),
     PopupUnfocused(iced::window::Id),
+    BarFocused,
     UiTick,
     WindowCloseRequested(iced::window::Id),
 }

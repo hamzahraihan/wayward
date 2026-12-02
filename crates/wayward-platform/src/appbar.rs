@@ -8,7 +8,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, RegisterWindowMessageW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     GWL_EXSTYLE, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
-    SW_SHOWNA, WS_EX_TOOLWINDOW,
+    SW_SHOW, SW_SHOWNA, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
 /// Opaque, `Copy + Send` reference to a Win32 window. No raw pointer escapes the platform crate.
@@ -34,6 +34,62 @@ pub fn physical_height(logical_height: u32, dpi: u32) -> i32 {
     let effective = if dpi == 0 { 96 } else { dpi };
     let scaled = (logical_height as f64) * (effective as f64) / 96.0;
     scaled.round() as i32
+}
+
+/// Extended window style for the bar: no taskbar button, no Alt+Tab entry, and
+/// never activated. `WS_EX_TOOLWINDOW` also makes GlazeWM and komorebi skip the
+/// window entirely, so a tiling manager never tiles, cloaks or moves it between
+/// workspaces. `WS_EX_NOACTIVATE` additionally keeps a click on the bar from
+/// taking focus away from whatever window the manager is currently managing.
+pub fn bar_ex_style(current: isize) -> isize {
+    current | (WS_EX_TOOLWINDOW.0 as isize) | (WS_EX_NOACTIVATE.0 as isize)
+}
+
+/// Reveal the AI popup once its tool-window style is in place, then take focus.
+/// winit's own show path rewrites `GWL_EXSTYLE` from its flags first, so the
+/// popup is shown here instead. Unlike the bar it must activate to receive keys.
+pub fn show_popup(hwnd: isize) {
+    mark_tool_window(hwnd);
+    let window = HWND(hwnd as *mut core::ffi::c_void);
+    // SAFETY: a live HWND owned by this process; SW_SHOW activates the window.
+    let _ = unsafe { ShowWindow(window, SW_SHOW) };
+    crate::focus::focus_window(hwnd);
+}
+
+/// Give an already-created window the tool-window style so a tiling manager
+/// skips it. Unlike [`bar_ex_style`] this keeps activation behaviour, which the
+/// AI popup needs in order to receive keyboard input.
+pub fn mark_tool_window(hwnd: isize) {
+    // SAFETY: the caller passes a live HWND value; converting the raw handle back
+    // into the wrapper type does not dereference anything.
+    let hwnd = HWND(hwnd as *mut core::ffi::c_void);
+    // SAFETY: GetWindowLongPtrW reads the extended style of that window; the index
+    // is documented and no pointer is dereferenced.
+    let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+    // SAFETY: same window, same documented index; the value is a plain flag set.
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style | WS_EX_TOOLWINDOW.0 as isize);
+    }
+    // SAFETY: SetWindowPos with null insert-after only refreshes the frame so the
+    // new style takes effect; every argument is a plain value.
+    let _ = unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+    };
+}
+
+/// Whether the committed rectangle needs to be re-applied. Re-applying an
+/// identical rectangle re-broadcasts `SPI_SETWORKAREA`, which a tiling window
+/// manager answers with its own re-tile — an avoidable feedback loop.
+pub fn should_reapply(last: Option<Rect>, next: Rect) -> bool {
+    last != Some(next)
 }
 
 /// `ABM_QUERYPOS` only adjusts the requested edge. Restore the opposite edge
@@ -96,6 +152,10 @@ pub struct AppBar {
     registered: bool,
     repositioning: AtomicBool,
     fullscreen_hidden: AtomicBool,
+    /// Last rectangle committed with `ABM_SETPOS`. Used to skip redundant
+    /// re-applies, which would broadcast `SPI_SETWORKAREA` again and can
+    /// ping-pong with a tiling window manager listening for it.
+    last_rect: Option<Rect>,
 }
 
 impl AppBar {
@@ -114,6 +174,7 @@ impl AppBar {
             registered: false,
             repositioning: AtomicBool::new(false),
             fullscreen_hidden: AtomicBool::new(false),
+            last_rect: None,
         };
 
         // SAFETY: `bar` is a local, exclusively owned APPBARDATA. Every field is a
@@ -137,13 +198,15 @@ impl AppBar {
         }
         bar.registered = true;
 
-        // Ensure WS_EX_TOOLWINDOW so the bar has no taskbar button / Alt+Tab entry.
+        // Ensure WS_EX_TOOLWINDOW (no taskbar button / Alt+Tab entry) and
+        // WS_EX_NOACTIVATE (clicking the bar must not steal focus from the
+        // managed window).
         // SAFETY: GetWindowLongPtrW/SetWindowLongPtrW operate on our own HWND with a
         // valid index (GWL_EXSTYLE) and flag value; no pointers are dereferenced.
         let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
         // SAFETY: same as above; SetWindowLongPtrW returns the previous value by value.
         unsafe {
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style | (WS_EX_TOOLWINDOW.0 as isize));
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, bar_ex_style(ex_style));
         }
         // SAFETY: SetWindowPos with null insert-after and SWP flags only changes style;
         // all arguments are values, no pointer dereference.
@@ -160,6 +223,12 @@ impl AppBar {
         };
 
         bar.apply_geometry();
+        // Reveal the bar ourselves: winit rewrites GWL_EXSTYLE from its own flags
+        // whenever it changes visibility, which drops WS_EX_TOOLWINDOW right
+        // before a tiling manager inspects the window. SW_SHOWNA shows without
+        // activating, so the launch focus is still never stolen.
+        // SAFETY: our own registered AppBar window with a live HWND.
+        let _ = unsafe { ShowWindow(hwnd, SW_SHOWNA) };
         Ok(bar)
     }
 
@@ -206,24 +275,27 @@ impl AppBar {
             bottom: data.rc.bottom,
         };
         let final_rect = query_rect(self.edge, approved, height_px);
-        data.rc = RECT {
-            left: final_rect.left,
-            top: final_rect.top,
-            right: final_rect.right,
-            bottom: final_rect.bottom,
-        };
-        // SAFETY: valid APPBARDATA with the corrected rectangle; ABM_SETPOS commits it.
-        unsafe {
-            SHAppBarMessage(ABM_SETPOS, &mut data);
+        if should_reapply(self.last_rect, final_rect) {
+            data.rc = RECT {
+                left: final_rect.left,
+                top: final_rect.top,
+                right: final_rect.right,
+                bottom: final_rect.bottom,
+            };
+            // SAFETY: valid APPBARDATA with the corrected rectangle; ABM_SETPOS commits it.
+            unsafe {
+                SHAppBarMessage(ABM_SETPOS, &mut data);
+            }
+            self.last_rect = Some(final_rect);
         }
         // SAFETY: MoveWindow takes plain integer coordinates for our own HWND.
         let _ = unsafe {
             windows::Win32::UI::WindowsAndMessaging::MoveWindow(
                 self.hwnd,
-                data.rc.left,
-                data.rc.top,
-                data.rc.right - data.rc.left,
-                data.rc.bottom - data.rc.top,
+                final_rect.left,
+                final_rect.top,
+                final_rect.right - final_rect.left,
+                final_rect.bottom - final_rect.top,
                 true,
             )
         };
@@ -309,15 +381,18 @@ impl AppBar {
             bottom: data.rc.bottom,
         };
         let final_rect = query_rect(self.edge, approved, height_px);
-        data.rc = RECT {
-            left: final_rect.left,
-            top: final_rect.top,
-            right: final_rect.right,
-            bottom: final_rect.bottom,
-        };
-        // SAFETY: valid APPBARDATA; see apply_geometry().
-        unsafe {
-            SHAppBarMessage(ABM_SETPOS, &mut data);
+        if should_reapply(self.last_rect, final_rect) {
+            data.rc = RECT {
+                left: final_rect.left,
+                top: final_rect.top,
+                right: final_rect.right,
+                bottom: final_rect.bottom,
+            };
+            // SAFETY: valid APPBARDATA; see apply_geometry().
+            unsafe {
+                SHAppBarMessage(ABM_SETPOS, &mut data);
+            }
+            self.last_rect = Some(final_rect);
         }
         release_claim(&self.repositioning);
     }
@@ -387,6 +462,7 @@ impl AppBar {
             return;
         }
         self.registered = false;
+        self.last_rect = None;
         let mut data = APPBARDATA {
             cbSize: std::mem::size_of::<APPBARDATA>() as u32,
             hWnd: self.hwnd,
@@ -413,8 +489,8 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     use super::{
-        claim_once, physical_height, query_rect, release_claim, set_fullscreen_hidden, AppBarEdge,
-        Rect,
+        bar_ex_style, claim_once, physical_height, query_rect, release_claim,
+        set_fullscreen_hidden, should_reapply, AppBarEdge, Rect,
     };
 
     #[test]
@@ -526,5 +602,34 @@ mod tests {
             result.is_err(),
             "reconfigure must report an error when no AppBar is attached"
         );
+    }
+
+    #[test]
+    fn bar_ex_style_sets_toolwindow_and_noactivate() {
+        use windows::Win32::UI::WindowsAndMessaging::{WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW};
+
+        let style = bar_ex_style(0);
+        assert_ne!(style & (WS_EX_TOOLWINDOW.0 as isize), 0);
+        assert_ne!(style & (WS_EX_NOACTIVATE.0 as isize), 0);
+    }
+
+    #[test]
+    fn bar_ex_style_preserves_existing_flags() {
+        let existing = 0x0008_0000_isize; // some unrelated WS_EX bit
+        let style = bar_ex_style(existing);
+        assert_ne!(style & existing, 0);
+    }
+
+    #[test]
+    fn should_reapply_skips_identical_rect() {
+        let rect = Rect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 28,
+        };
+        assert!(should_reapply(None, rect));
+        assert!(!should_reapply(Some(rect), rect));
+        assert!(should_reapply(Some(rect), Rect { bottom: 35, ..rect }));
     }
 }

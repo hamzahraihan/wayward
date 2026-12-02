@@ -3,6 +3,7 @@ pub enum CliAction {
     Run,
     PrintConfigPath,
     OpenConfig,
+    WmRules { target: String },
     SetCredential { provider: String },
     DeleteCredential { provider: String },
 }
@@ -26,6 +27,14 @@ where
         }
         if arg == std::ffi::OsStr::new("--open-config") {
             return CliAction::OpenConfig;
+        }
+        if arg == std::ffi::OsStr::new("--wm-rules") {
+            let target = args
+                .get(index + 1)
+                .and_then(|value| value.to_str())
+                .unwrap_or_default()
+                .to_owned();
+            return CliAction::WmRules { target };
         }
         if arg == std::ffi::OsStr::new("--set-credential") {
             let provider = args
@@ -104,6 +113,26 @@ mod tests {
             classify(args(&["--delete-credential", "codex-official"])),
             CliAction::DeleteCredential {
                 provider: "codex-official".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn wm_rules_consumes_target_argument() {
+        assert_eq!(
+            classify(args(&["--wm-rules", "glazewm"])),
+            CliAction::WmRules {
+                target: "glazewm".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn wm_rules_without_target_yields_empty_target() {
+        assert_eq!(
+            classify(args(&["--wm-rules"])),
+            CliAction::WmRules {
+                target: String::new()
             }
         );
     }

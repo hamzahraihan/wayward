@@ -2,6 +2,7 @@ pub mod appbar;
 pub mod audio;
 pub mod console;
 pub mod credentials;
+pub mod focus;
 pub mod foreground;
 pub mod network;
 pub mod power;
@@ -18,6 +19,7 @@ pub use console::{claim_ctrl_event, read_secret, ConsoleGuard};
 pub use credentials::{
     account_for, delete as delete_credential, load as load_credential, store as store_credential,
 };
+pub use focus::{focus_window, foreground_window, restore_focus};
 pub use power::*;
 pub use screen::*;
 pub use shell::*;
