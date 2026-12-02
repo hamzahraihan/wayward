@@ -38,9 +38,19 @@ public class SmokeWin32 {
     [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
     [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")] public static extern IntPtr GetWindowLongPtr(IntPtr hWnd, int nIndex);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll", SetLastError = true)] public static extern bool SystemParametersInfo(uint uiAction, uint uiParam, ref RECT pvParam, uint fWinIni);
     public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
 }
 "@
+
+# WS_EX_TOOLWINDOW / WS_EX_NOACTIVATE, and GWL_EXSTYLE.
+$EX_TOOLWINDOW = [int64]0x00000080
+$EX_NOACTIVATE = [int64]0x08000000
+$GWL_EXSTYLE = -20
+# SPI_GETWORKAREA
+$SPI_GETWORKAREA = 0x0030
 
 function Get-VisibleWindows([uint32]$OwnerPid) {
     $found = New-Object System.Collections.Generic.List[IntPtr]
@@ -61,6 +71,16 @@ function Get-RectOf([IntPtr]$hWnd) {
     $box = New-Object SmokeWin32+RECT
     [void][SmokeWin32]::GetWindowRect($hWnd, [ref]$box)
     return $box
+}
+
+function Get-WorkArea {
+    $box = New-Object SmokeWin32+RECT
+    [void][SmokeWin32]::SystemParametersInfo($SPI_GETWORKAREA, 0, [ref]$box, 0)
+    return $box
+}
+
+function Get-ExStyle([IntPtr]$hWnd) {
+    return [int64][SmokeWin32]::GetWindowLongPtr($hWnd, $GWL_EXSTYLE)
 }
 
 function Wait-Until([scriptblock]$Condition, [int]$TimeoutMs) {
@@ -90,11 +110,11 @@ function Record([string]$Status, [string]$Label) {
 }
 
 $binary = @(
-    (Join-Path $PSScriptRoot '..\target\debug\wayward-app.exe'),
-    'G:\Temp\rust\target\debug\wayward-app.exe'
+    (Join-Path $PSScriptRoot '..\target\debug\wayward.exe'),
+    'G:\Temp\rust\target\debug\wayward.exe'
 ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
 if (-not $binary) {
-    Write-Host 'FAIL  wayward-app.exe not found; run cargo build -p wayward-app first'
+    Write-Host 'FAIL  wayward.exe not found; run cargo build -p wayward-app first'
     exit 1
 }
 
@@ -105,6 +125,8 @@ if ($Mode -eq 'real') {
     $configLines += @('', '[[ai.providers]]', 'id = "claude-code"', 'enabled = true', 'interval_ms = 300000', 'limit = 1000000.0', 'reset_after_secs = 18000')
 }
 ($configLines -join "`n") | Set-Content -LiteralPath (Join-Path $configDir 'wayward.toml') -Encoding utf8
+
+$beforeWork = Get-WorkArea
 
 $psi = New-Object System.Diagnostics.ProcessStartInfo
 $psi.FileName = $binary
@@ -129,6 +151,36 @@ try {
     }
 
     if ($bar) {
+        $exStyle = Get-ExStyle $bar.Handle
+        $isTool = ($exStyle -band $EX_TOOLWINDOW) -ne 0
+        $isNoActivate = ($exStyle -band $EX_NOACTIVATE) -ne 0
+        Record $(if ($isTool) { 'PASS' } else { 'FAIL' }) 'bar has WS_EX_TOOLWINDOW (no taskbar or Alt+Tab entry)'
+        Record $(if ($isNoActivate) { 'PASS' } else { 'FAIL' }) 'bar has WS_EX_NOACTIVATE (never takes focus from a tiling WM)'
+
+        $barHeight = $b.Bottom - $b.Top
+        # The AppBar registers a few seconds into startup, so poll instead of
+        # sampling the work area once right after the window appears.
+        $script:reserved = 0
+        [void](Wait-Until {
+            $work = Get-WorkArea
+            $script:reserved = if ($b.Top -le 0) {
+                $work.Top - $beforeWork.Top
+            }
+            else {
+                $beforeWork.Bottom - $work.Bottom
+            }
+            $script:reserved -ge $barHeight
+        } 4000)
+        Record $(if ($script:reserved -ge $barHeight) { 'PASS' } else { 'FAIL' }) "work area reserved ($($script:reserved) px for a $barHeight px bar)"
+
+        $fgBefore = [SmokeWin32]::GetForegroundWindow()
+        [void][SmokeWin32]::SetCursorPos($b.Right - 20, $b.Top + [Math]::Max(4, [int](($b.Bottom - $b.Top) / 2)))
+        [SmokeWin32]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+        [SmokeWin32]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+        Start-Sleep -Milliseconds 300
+        $fgAfter = [SmokeWin32]::GetForegroundWindow()
+        Record $(if ($fgAfter -eq $fgBefore) { 'PASS' } else { 'FAIL' }) "clicking the bar does not change the foreground window (before $fgBefore after $fgAfter)"
+
         $known = @([IntPtr[]](Get-VisibleWindows $ownerPid))
 
         if ($RequirePopup) {
@@ -175,6 +227,12 @@ try {
         if ($exited) {
             $left = (Get-VisibleWindows $ownerPid).Count
             Record $(if ($left -eq 0) { 'PASS' } else { 'FAIL' }) "no windows left behind ($left)"
+            $released = Wait-Until {
+                $work = Get-WorkArea
+                $work.Top -eq $beforeWork.Top -and $work.Bottom -eq $beforeWork.Bottom
+            } 4000
+            $work = Get-WorkArea
+            Record $(if ($released) { 'PASS' } else { 'FAIL' }) "work area released on exit ($($work.Top)-$($work.Bottom), before $($beforeWork.Top)-$($beforeWork.Bottom))"
         }
     }
 

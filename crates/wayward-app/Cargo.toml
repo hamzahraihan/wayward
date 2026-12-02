@@ -4,6 +4,12 @@ edition.workspace = true
 rust-version.workspace = true
 version.workspace = true
 
+# The executable name is what window-manager rules match on, so ship
+# `wayward.exe` rather than `wayward-app.exe`.
+[[bin]]
+name = "wayward"
+path = "src/main.rs"
+
 [dependencies]
 iced = { workspace = true }
 dirs = { workspace = true }
